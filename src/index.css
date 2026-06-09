@@ -1,0 +1,15 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  background-color: #020617;
+}
+
+.cursor-none {
+  cursor: none;
+}
+
+.video-js .vjs-error-display {
+  display: none !important;
+}

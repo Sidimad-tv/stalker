@@ -1,0 +1,1054 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import React, {
+  useRef,
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  type ReactNode,
+} from 'react';
+import { formatTime, isTizenDevice } from '@/utils/helpers';
+import { isHLSProvider, type MediaProviderAdapter } from '@vidstack/react';
+import { toast } from 'react-toastify';
+import { URL_PATHS, BASE_URL } from '@/services/api';
+import type { VideoFitMode, SeekOverlayData } from '@/types';
+import {
+  VideoContext,
+  type VideoContextType,
+} from '@/context/video/VideoContextTypes';
+import { saveUserProgress, getUserProgress } from '@/services/services';
+import { useAuth } from '@/context/AuthContext';
+
+interface VideoProviderProps {
+  children: ReactNode;
+  streamUrl?: string | null;
+  rawStreamUrl?: string | null;
+  itemId?: string | null;
+  seasonId?: string | null;
+  categoryId?: string | null;
+  contentType: 'movie' | 'series' | 'tv';
+  mediaId?: string | null;
+  item?: any;
+  seriesItem?: any;
+  channelInfo?: any;
+  previewChannelInfo?: any;
+  epgData?: any;
+  channels?: any[];
+  episodes?: any[];
+  channelGroups?: any[];
+  onNextChannel?: () => void;
+  onPrevChannel?: () => void;
+  onChannelSelect?: (item: any) => void;
+  onEpisodeSelect?: (item: any) => void;
+  onLoadMoreEpisodes?: () => Promise<void>;
+  favorites: string[];
+  recentChannels?: string[];
+  toggleFavorite: (channel: any) => void;
+  initialPlaybackState?: any;
+  onEnded?: () => void;
+  onBack: () => void;
+  receivers?: any[];
+  isReceiver?: boolean;
+  castTo?: (deviceId: string, media: any, state: any) => void;
+  refreshReceivers?: () => void;
+}
+
+export const VideoProvider: React.FC<VideoProviderProps> = ({
+  children,
+  streamUrl,
+  rawStreamUrl,
+  contentType,
+  mediaId,
+  item,
+  seriesItem,
+  itemId,
+  seasonId,
+  categoryId,
+  channelInfo,
+  previewChannelInfo,
+  epgData,
+  channels,
+  episodes,
+  channelGroups,
+  onNextChannel,
+  onPrevChannel,
+  onChannelSelect,
+  onEpisodeSelect,
+  onLoadMoreEpisodes,
+  favorites,
+  recentChannels,
+  toggleFavorite,
+  initialPlaybackState,
+  onBack,
+  receivers,
+  isReceiver,
+  castTo,
+    refreshReceivers,
+}) => {
+  const { user, updatePreferences } = useAuth();
+  const isTizen = isTizenDevice();
+
+  // --- Refs ---
+  const playerContainerRef = useRef<HTMLDivElement>(null);
+  const settingsMenuRef = useRef<HTMLDivElement>(null);
+  const playerRef = useRef<any | null>(null);
+  const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cursorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekRunTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekRunStart = useRef<number | null>(null);
+  const seekRunLevel = useRef<number>(0);
+  const seekRunDirection = useRef<number>(0);
+  const hasRestoredProgress = useRef(false);
+  const isRetrying = useRef(false);
+  const seekFadeOutTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasCompletedPlayback = useRef(false);
+
+  const SEEK_LEVELS = useMemo(() => [10, 30, 60, 180], []);
+
+  // --- App & UI States ---
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [cursorVisible, setCursorVisible] = useState(true);
+  const [copied, setCopied] = useState(false);
+  const [useProxy, setUseProxy] = useState(!isTizenDevice());
+  const [retryCount, setRetryCount] = useState(0);
+  const [reloadTrigger, setReloadTrigger] = useState(0);
+  const [isRecovering, setIsRecovering] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [pendingNextIndex, setPendingNextIndex] = useState<number | null>(null);
+  const [isTooltipVisible, setIsTooltipVisible] = useState(false);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const [showChannelList, setShowChannelList] = useState(false);
+  const [showEpisodeList, setShowEpisodeList] = useState(false);
+  const [seekOverlay, setSeekOverlay] = useState<SeekOverlayData | null>(null);
+  const [subtitles, setSubtitles] = useState<any[]>([]);
+
+  const [fitMode, setFitMode] = useState<VideoFitMode>(
+    (user?.preferences?.videoFitMode as VideoFitMode) || 'contain'
+  );
+
+  useEffect(() => {
+    if (user?.preferences?.videoFitMode) {
+      setFitMode(user.preferences.videoFitMode as VideoFitMode);
+    }
+  }, [user]);
+
+  const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false);
+  const [activeSettingsMenu, setActiveSettingsMenu] = useState<
+    'main' | 'quality' | 'audio' | 'subtitles' | 'cast'
+  >('main');
+
+  // --- Live TV States ---
+  const [currentProgram, setCurrentProgram] = useState<any | null>(null);
+  const [nextProgram, setNextProgram] = useState<any | null>(null);
+  const [programProgress, setProgramProgress] = useState(0);
+  const [liveTime, setLiveTime] = useState('');
+
+  const isFavorite = channelInfo ? favorites.includes(channelInfo.id) : false;
+  // Always true now since we use Vidstack's native menus which auto-populate
+  const showSettingsButton = true;
+
+  // --- Live Time Update ---
+  useEffect(() => {
+    if (contentType !== 'tv') return;
+    const updateLiveTime = () => {
+      const now = new Date();
+      setLiveTime(
+        `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+      );
+    };
+    updateLiveTime();
+    const interval = setInterval(updateLiveTime, 1000);
+    return () => clearInterval(interval);
+  }, [contentType]);
+
+  useEffect(() => {
+    if (fitMode && user) {
+      updatePreferences({ videoFitMode: fitMode });
+    }
+  }, [fitMode, user, updatePreferences]);
+
+  useEffect(() => {
+    setIsRecovering(false);
+    isRetrying.current = false;
+    setRetryCount(0);
+    hasCompletedPlayback.current = false;
+  }, [streamUrl, rawStreamUrl]);
+
+  useEffect(() => {
+    if (!streamUrl || contentType === 'tv') {
+      setSubtitles([]);
+      return;
+    }
+
+    const isProgressive = [
+      ".mp4",
+      ".mkv",
+      ".avi",
+      ".mov",
+      ".flv",
+      ".wmv",
+      ".m4v",
+      ".3gp",
+      ".mpg",
+      ".mpeg",
+    ].some((ext) => rawStreamUrl?.toLowerCase().split("?")[0].endsWith(ext));
+
+    if (!isProgressive) {
+      setSubtitles([]);
+      return;
+    }
+
+    const fetchSubtitles = async () => {
+      try {
+        const b64url = btoa(rawStreamUrl!);
+        const response = await fetch(`${BASE_URL}/media/info?url=${b64url}`);
+        if (!response.ok) return;
+        const data = await response.json();
+        if (data.subtitles && Array.isArray(data.subtitles)) {
+          const mapped = data.subtitles.map((sub: any, idx: number) => {
+            const hostPart = BASE_URL.replace("/api", "");
+            return {
+              src: `${hostPart}/api/media/subtitle?url=${b64url}&track=${sub.index}`,
+              label: sub.title || sub.language || `Track ${idx + 1}`,
+              srclang: sub.language || 'und',
+              id: sub.index,
+            };
+          });
+          setSubtitles(mapped);
+        }
+      } catch (err) {
+        console.error("Failed to fetch subtitles:", err);
+      }
+    };
+
+    fetchSubtitles();
+  }, [streamUrl, rawStreamUrl, contentType]);
+
+  // --- Controls & Cursor Visibility ---
+  const showControlsAndCursor = useCallback(() => {
+    setControlsVisible(true);
+    setCursorVisible(true);
+    if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+    if (cursorTimeoutRef.current) clearTimeout(cursorTimeoutRef.current);
+    controlsTimeoutRef.current = setTimeout(
+      () => setControlsVisible(false),
+      5000
+    );
+    cursorTimeoutRef.current = setTimeout(() => setCursorVisible(false), 5000);
+  }, []);
+
+  useEffect(() => {
+    showControlsAndCursor();
+    return () => {
+      if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+      if (cursorTimeoutRef.current) clearTimeout(cursorTimeoutRef.current);
+    };
+  }, [showControlsAndCursor]);
+
+  // --- Actions ---
+  const handleSkipButtonClick = useCallback(
+    (seconds: number, isLeftRight: boolean = false) => {
+      const player = playerRef.current;
+      if (!player) return;
+
+      const direction = seconds > 0 ? 1 : -1;
+
+      const currentDuration = player.state?.duration || player.duration || 0;
+      const currentTime = player.state?.currentTime || player.currentTime || 0;
+
+      if (seekRunTimer.current) clearTimeout(seekRunTimer.current);
+      if (seekFadeOutTimer.current) clearTimeout(seekFadeOutTimer.current);
+
+      if (
+        seekRunStart.current === null ||
+        seekRunDirection.current !== direction
+      ) {
+        seekRunStart.current = currentTime;
+        seekRunLevel.current = 0;
+        seekRunDirection.current = direction;
+      } else {
+        seekRunLevel.current += 1;
+      }
+
+      const maxLevelIndex = SEEK_LEVELS.length - 1;
+      const offset =
+        seekRunLevel.current <= maxLevelIndex
+          ? SEEK_LEVELS[seekRunLevel.current]
+          : SEEK_LEVELS[maxLevelIndex] +
+            (seekRunLevel.current - maxLevelIndex) * 60;
+
+      const targetTime = Math.max(
+        0,
+        Math.min(currentDuration, seekRunStart.current! + offset * direction)
+      );
+
+      player.currentTime = targetTime;
+
+      setSeekOverlay({
+        visible: true,
+        text: `${direction > 0 ? '+' : '-'}${offset}s`,
+        time: formatTime(targetTime),
+        isLeftRight,
+      });
+
+      if (!isLeftRight) {
+        showControlsAndCursor();
+      }
+
+      seekRunTimer.current = setTimeout(() => {
+        seekRunStart.current = null;
+        seekRunLevel.current = 0;
+        if (isLeftRight) {
+          setControlsVisible(false);
+        }
+        seekFadeOutTimer.current = setTimeout(() => {
+          setSeekOverlay(null);
+          seekFadeOutTimer.current = null;
+        }, 300);
+      }, 1500);
+    },
+    [SEEK_LEVELS, showControlsAndCursor]
+  );
+
+  const cycleFitMode = useCallback(() => {
+    const FIT_MODES: VideoFitMode[] = ['contain', 'cover', 'fill'];
+    setFitMode(
+      (curr) => FIT_MODES[(FIT_MODES.indexOf(curr) + 1) % FIT_MODES.length]
+    );
+  }, []);
+
+  const toggleSettingsMenu = useCallback(() => {
+    setIsSettingsMenuOpen((prev) => !prev);
+    if (!isSettingsMenuOpen) setActiveSettingsMenu('main');
+  }, [isSettingsMenuOpen]);
+
+  const handleCopyLink = useCallback(async () => {
+    if (rawStreamUrl) {
+      try {
+        await navigator.clipboard.writeText(rawStreamUrl);
+      } catch {
+        const tempInput = document.createElement('textarea');
+        tempInput.value = rawStreamUrl;
+        document.body.appendChild(tempInput);
+        tempInput.select();
+        document.execCommand('copy');
+        document.body.removeChild(tempInput);
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
+  }, [rawStreamUrl]);
+
+  const handleCast = useCallback(
+    (deviceId: string) => {
+      if (!item && !previewChannelInfo && !channelInfo) return;
+      const baseUrl = URL_PATHS.HOST || window.location.origin;
+      const formatUrl = (url?: string | null) =>
+        url?.startsWith('http')
+          ? url
+          : url
+            ? `${baseUrl}${url.startsWith('/') ? '' : '/'}${url}`
+            : undefined;
+
+      if (castTo) {
+        castTo(
+          deviceId,
+          {
+            media: item || previewChannelInfo || channelInfo,
+            streamUrl: formatUrl(streamUrl),
+            rawStreamUrl: formatUrl(rawStreamUrl),
+            contentType,
+          },
+          {
+            currentTime: playerRef.current?.currentTime || 0,
+            volume: playerRef.current?.volume || 1,
+            muted: playerRef.current?.muted || false,
+          }
+        );
+      }
+      toast.success('Casting started...');
+      setIsSettingsMenuOpen(false);
+    },
+    [
+      item,
+      previewChannelInfo,
+      channelInfo,
+      streamUrl,
+      rawStreamUrl,
+      castTo,
+      contentType,
+    ]
+  );
+
+  const toggleChannelList = useCallback(() => {
+    showControlsAndCursor();
+    if (controlsVisible) setShowChannelList(true);
+  }, [controlsVisible, showControlsAndCursor]);
+
+  const onProviderChange = useCallback(
+    (provider: MediaProviderAdapter | null) => {
+      if (provider && isHLSProvider(provider)) {
+        console.log('[VideoPlayer] HLS provider loaded');
+        provider.config = {
+          enableSoftwareAES: true,
+          enableWorker: true,
+          stretchShortVideoTrack: true,
+          manifestLoadingTimeOut: 30000, // 30s
+          manifestLoadingMaxRetry: 10,
+          manifestLoadingRetryDelay: 1000,
+          levelLoadingTimeOut: 30000, // 30s
+          levelLoadingMaxRetry: 10,
+          levelLoadingRetryDelay: 1000,
+          fragLoadingTimeOut: 30000, // 30s
+          fragLoadingMaxRetry: 10,
+          fragLoadingRetryDelay: 1000,
+        };
+
+        // Listen for hls.js instances and attach error listeners
+        (provider as any).onInstanceChange?.((hlsInstance: any) => {
+          if (!hlsInstance) return;
+          console.log('[VideoPlayer] HLS instance changed, binding error listener');
+          hlsInstance.on('hlsError', (_event: any, data: any) => {
+            console.log('[VideoPlayer] HLS event error details:', data);
+            const isNetwork404 = 
+              data.response?.status === 404 || 
+              data.response?.code === 404 ||
+              data.details?.includes('404') ||
+              data.reason?.includes('404');
+              
+            if (isNetwork404) {
+              if (contentType === 'tv') {
+                console.log('[VideoPlayer] HLS 404 error detected, setting error state');
+                setStreamError('Channel is not available 404 status');
+                setIsRecovering(false);
+              }
+            }
+          });
+        });
+      }
+    },
+    [contentType]
+  );
+
+  const handleCanPlay = useCallback(() => {
+    const player = playerRef.current;
+    if (!player) return;
+    setIsRecovering(false);
+    isRetrying.current = false;
+
+    if (initialPlaybackState) {
+      if (initialPlaybackState.volume !== undefined)
+        player.volume = initialPlaybackState.volume;
+      if (initialPlaybackState.muted !== undefined)
+        player.muted = initialPlaybackState.muted;
+    }
+  }, [initialPlaybackState]);
+
+  const completePlayback = useCallback(async () => {
+    if (!mediaId || contentType === 'tv' || hasCompletedPlayback.current) return;
+    hasCompletedPlayback.current = true;
+    const player = playerRef.current;
+    const dur = player?.duration || 0;
+
+    // Resolve next episode
+    let nextEp: any = null;
+    if (contentType === 'series' && episodes && episodes.length > 0 && item) {
+      const activeCardId = item._episodeCardId || item.id;
+      const activeCardIdStr = activeCardId !== undefined && activeCardId !== null ? String(activeCardId) : '';
+      const curIndex = episodes.findIndex((ep: any) => {
+        if (ep.id === undefined || ep.id === null) return false;
+        const epIdStr = String(ep.id);
+        return (
+          epIdStr === activeCardIdStr ||
+          epIdStr === activeCardIdStr.replace('ep_', '') ||
+          activeCardIdStr === epIdStr.replace('ep_', '')
+        );
+      });
+
+      if (curIndex !== -1) {
+        const getEpNum = (ep: any) => {
+          const numVal = ep.series_number ?? ep.episode_number;
+          return numVal !== undefined ? Number(numVal) : NaN;
+        };
+
+        let isDescending = false;
+        const firstEpNum = getEpNum(episodes[0]);
+        const lastEpNum = getEpNum(episodes[episodes.length - 1]);
+        if (!isNaN(firstEpNum) && !isNaN(lastEpNum) && episodes.length > 1) {
+          isDescending = firstEpNum > lastEpNum;
+        }
+
+        const currentEpisodeObj = episodes[curIndex];
+        const curEpNum = getEpNum(currentEpisodeObj);
+
+        if (!isNaN(curEpNum)) {
+          nextEp = episodes.find((ep: any) => getEpNum(ep) === curEpNum + 1);
+        }
+
+        if (!nextEp) {
+          const nextIndex = isDescending ? curIndex - 1 : curIndex + 1;
+          if (nextIndex >= 0 && nextIndex < episodes.length) {
+            nextEp = episodes[nextIndex];
+          }
+        }
+      }
+    }
+
+    const completedMeta = {
+      mediaId,
+      itemId,
+      type: contentType,
+      timestamp: Date.now(),
+    };
+
+    // Mark current episode completed
+    await saveUserProgress(mediaId, dur, true, completedMeta).catch(() => {});
+
+    if (contentType === 'series' && itemId && itemId !== mediaId) {
+      if (nextEp) {
+        // If there is a next episode, update the series progress to point to that next episode (completed = false)
+        const nextProgressData = {
+          id: itemId,
+          playbackFileId: nextEp.id,
+          mediaId: nextEp.id, // next episode ID
+          itemId,             // series ID
+          seasonId,
+          categoryId,
+          type: contentType,
+          title: seriesItem?.name || seriesItem?.title || '',
+          currentTime: 0,
+          duration: 0,
+          progressPercent: 0,
+          timestamp: Date.now(),
+          name: seriesItem?.name || seriesItem?.title || '',
+          episodeTitle: nextEp.name || nextEp.title || '',
+          screenshot_uri: seriesItem?.screenshot_uri || nextEp.screenshot_uri || '',
+          is_series: 1,
+          cmd: nextEp.cmd || '',
+          series_number: nextEp.series_number,
+        };
+        await saveUserProgress(itemId, 0, false, nextProgressData).catch(() => {});
+        await saveUserProgress(nextEp.id, 0, false, nextProgressData).catch(() => {});
+      } else {
+        // If no next episode, mark the series as completed
+        await saveUserProgress(itemId, dur, true, completedMeta).catch(() => {});
+      }
+    }
+  }, [contentType, mediaId, itemId, episodes, item, seasonId, categoryId, seriesItem]);
+
+  // Cleaned TimeUpdate: No UI Re-renders, only progress restore & completion logic
+  const handleTimeUpdate = useCallback(() => {
+    const player = playerRef.current;
+    if (!player) return;
+
+    const time = player.currentTime;
+    const dur = player.duration;
+
+    if (!hasRestoredProgress.current && time >= 1) {
+      hasRestoredProgress.current = true;
+      let targetTime = initialPlaybackState?.currentTime || 0;
+      getUserProgress().then((records) => {
+        const record = records.find(r => r.mediaId === (itemId || mediaId));
+        if (record && !record.completed && record.progress > targetTime) {
+          targetTime = record.progress;
+        }
+        if (targetTime > 2) {
+          player.currentTime = targetTime;
+        }
+      }).catch(err => {
+        console.error("Failed to restore progress from API:", err);
+        if (targetTime > 2) player.currentTime = targetTime;
+      });
+    }
+
+    if (dur > 0 && contentType !== 'tv' && time / dur >= 0.9 && mediaId) {
+      completePlayback();
+    }
+  }, [contentType, mediaId, itemId, initialPlaybackState, completePlayback]);
+
+  const handleError = useCallback(
+    async (event: any) => {
+      if (isRetrying.current) return;
+      const error = event?.detail || event?.error || playerRef.current?.error || playerRef.current?.state?.error;
+      console.log('[VideoPlayer] handleError details:', { error, event });
+
+      let is404 = false;
+      if (
+        error?.code === 4 ||
+        error?.message?.includes('404') ||
+        String(error)?.includes('404')
+      ) {
+        is404 = true;
+      }
+
+      // Check stream URL status directly if we suspect a network/resource error
+      if (!is404 && streamUrl && contentType === 'tv') {
+        try {
+          // Perform a fast HEAD request to check URL status
+          const response = await fetch(streamUrl, { method: 'HEAD' });
+          if (response.status === 404) {
+            is404 = true;
+          }
+        } catch {
+          // Try with GET and a short timeout
+          try {
+            const response = await fetch(streamUrl, { signal: AbortSignal.timeout(2000) });
+            if (response.status === 404) {
+              is404 = true;
+            }
+          } catch (err) {
+            console.error('[VideoPlayer] Fetch check for 404 failed:', err);
+          }
+        }
+      }
+
+      if (is404) {
+        if (contentType === 'tv') {
+          console.log('[VideoPlayer] 404 status confirmed. Showing error overlay.');
+          setStreamError('Channel is not available 404 status');
+          setIsRecovering(false);
+          return;
+        }
+      }
+
+      if (
+        error?.code === 4 ||
+        error?.message?.includes('500')
+      ) {
+        toast.error('Stream error. Please try another source.');
+        return;
+      }
+
+      if (retryCount < 10) {
+        isRetrying.current = true;
+        setIsRecovering(true);
+        setTimeout(
+          () => {
+            setRetryCount((prev) => prev + 1);
+            setReloadTrigger((prev) => prev + 1);
+            setIsRecovering(false);
+          },
+          Math.min(1000 * Math.pow(2, retryCount), 5000)
+        );
+      } else {
+        toast.error('Failed to load stream after multiple attempts');
+        setIsRecovering(false);
+      }
+    },
+    [retryCount, contentType, streamUrl]
+  );
+
+  const saveProgress = useCallback(() => {
+    if (contentType === 'tv') return;
+    const player = playerRef.current;
+    if (
+      !player ||
+      !mediaId ||
+      !player.duration ||
+      player.duration <= 0 ||
+      player.currentTime <= 2
+    )
+      return;
+
+    if (player.currentTime / player.duration >= 0.9) return;
+
+    const targetKeyId = itemId && itemId !== mediaId ? itemId : mediaId;
+    const progressData = {
+      id: targetKeyId,
+      playbackFileId: itemId || mediaId,
+      mediaId,
+      itemId,
+      seasonId,
+      categoryId,
+      type: contentType,
+      title:
+        seriesItem?.name ||
+        seriesItem?.title ||
+        item?.name ||
+        item?.title ||
+        '',
+      currentTime: player.currentTime,
+      duration: player.duration,
+      progressPercent: Math.round((player.currentTime / player.duration) * 100),
+      timestamp: Date.now(),
+      name:
+        seriesItem?.name ||
+        seriesItem?.title ||
+        item?.name ||
+        item?.title ||
+        '',
+      episodeTitle: item?.name || item?.title || '',
+      screenshot_uri: seriesItem?.screenshot_uri || item?.screenshot_uri || '',
+      is_series: seriesItem ? 1 : 0,
+      cmd: item?.cmd || rawStreamUrl || '',
+      series_number: item?.series_number,
+    };
+
+    saveUserProgress(targetKeyId, player.currentTime, false, progressData).catch(err => {
+      console.error('Failed to save progress to DB:', err);
+    });
+    if (mediaId) {
+      saveUserProgress(mediaId, player.currentTime, false, progressData).catch(() => {});
+    }
+  }, [
+    contentType,
+    mediaId,
+    itemId,
+    seasonId,
+    categoryId,
+    seriesItem,
+    item?.name,
+    item?.title,
+    item?.screenshot_uri,
+    item?.cmd,
+    item?.series_number,
+    rawStreamUrl,
+  ]);
+
+
+
+  const handleEnded = useCallback(() => {
+    completePlayback();
+
+    // Smart Auto-Play next episode
+    if (episodes && episodes.length > 0 && item && onEpisodeSelect) {
+      const activeCardId = item._episodeCardId || item.id;
+      const activeCardIdStr = activeCardId !== undefined && activeCardId !== null ? String(activeCardId) : '';
+      const curIndex = episodes.findIndex((ep: any) => {
+        if (ep.id === undefined || ep.id === null) return false;
+        const epIdStr = String(ep.id);
+        return (
+          epIdStr === activeCardIdStr ||
+          epIdStr === activeCardIdStr.replace('ep_', '') ||
+          activeCardIdStr === epIdStr.replace('ep_', '')
+        );
+      });
+
+      if (curIndex !== -1) {
+        const getEpNum = (ep: any) => {
+          const numVal = ep.series_number ?? ep.episode_number;
+          return numVal !== undefined ? Number(numVal) : NaN;
+        };
+
+        // Determine if the episode list is descending based on episode numbers
+        let isDescending = false;
+        const firstEpNum = getEpNum(episodes[0]);
+        const lastEpNum = getEpNum(episodes[episodes.length - 1]);
+        if (!isNaN(firstEpNum) && !isNaN(lastEpNum) && episodes.length > 1) {
+          isDescending = firstEpNum > lastEpNum;
+        }
+
+        const currentEpisodeObj = episodes[curIndex];
+        const curEpNum = getEpNum(currentEpisodeObj);
+
+        if (!isNaN(curEpNum)) {
+          // Look for next episode number N + 1
+          const nextEp = episodes.find(
+            (ep: any) => getEpNum(ep) === curEpNum + 1
+          );
+          if (nextEp) {
+            toast.info(`Playing Next Episode: ${nextEp.name || nextEp.title}`);
+            onEpisodeSelect(nextEp);
+            return;
+          }
+        }
+
+        // Fallback: Use index based on list direction (if descending, next is index-1)
+        const nextIndex = isDescending ? curIndex - 1 : curIndex + 1;
+        if (nextIndex >= 0 && nextIndex < episodes.length) {
+          const nextEp = episodes[nextIndex];
+          toast.info(`Playing Next Episode: ${nextEp.name || nextEp.title}`);
+          onEpisodeSelect(nextEp);
+        } else if (nextIndex === episodes.length && onLoadMoreEpisodes) {
+          toast.info("Loading next episodes...");
+          setPendingNextIndex(nextIndex);
+          onLoadMoreEpisodes().catch((err) => {
+            console.error("Failed to load more episodes:", err);
+            setPendingNextIndex(null);
+          });
+        }
+      }
+    }
+  }, [episodes, item, onEpisodeSelect, onLoadMoreEpisodes, completePlayback]);
+
+  const playNextEpisode = useCallback(() => {
+    if (episodes && episodes.length > 0 && item && onEpisodeSelect) {
+      const activeCardId = item._episodeCardId || item.id;
+      const activeCardIdStr = activeCardId !== undefined && activeCardId !== null ? String(activeCardId) : '';
+      const curIndex = episodes.findIndex((ep: any) => {
+        if (ep.id === undefined || ep.id === null) return false;
+        const epIdStr = String(ep.id);
+        return (
+          epIdStr === activeCardIdStr ||
+          epIdStr === activeCardIdStr.replace('ep_', '') ||
+          activeCardIdStr === epIdStr.replace('ep_', '')
+        );
+      });
+
+      if (curIndex !== -1) {
+        const getEpNum = (ep: any) => {
+          const numVal = ep.series_number ?? ep.episode_number;
+          return numVal !== undefined ? Number(numVal) : NaN;
+        };
+
+        // Determine if the episode list is descending based on episode numbers
+        let isDescending = false;
+        const firstEpNum = getEpNum(episodes[0]);
+        const lastEpNum = getEpNum(episodes[episodes.length - 1]);
+        if (!isNaN(firstEpNum) && !isNaN(lastEpNum) && episodes.length > 1) {
+          isDescending = firstEpNum > lastEpNum;
+        }
+
+        const currentEpisodeObj = episodes[curIndex];
+        const curEpNum = getEpNum(currentEpisodeObj);
+
+        let nextEp = null;
+        if (!isNaN(curEpNum)) {
+          nextEp = episodes.find(
+            (ep: any) => getEpNum(ep) === curEpNum + 1
+          );
+        }
+
+        if (nextEp) {
+          saveProgress();
+          toast.info(`Playing Next Episode: ${nextEp.name || nextEp.title}`);
+          onEpisodeSelect(nextEp);
+          return;
+        }
+
+        const nextIndex = isDescending ? curIndex - 1 : curIndex + 1;
+        if (nextIndex >= 0 && nextIndex < episodes.length) {
+          const nextEp = episodes[nextIndex];
+          saveProgress();
+          toast.info(`Playing Next Episode: ${nextEp.name || nextEp.title}`);
+          onEpisodeSelect(nextEp);
+        } else if (nextIndex === episodes.length && onLoadMoreEpisodes) {
+          toast.info("Loading next episodes...");
+          setPendingNextIndex(nextIndex);
+          onLoadMoreEpisodes().catch((err) => {
+            console.error("Failed to load more episodes:", err);
+            setPendingNextIndex(null);
+          });
+        }
+      }
+    }
+  }, [episodes, item, onEpisodeSelect, onLoadMoreEpisodes, saveProgress]);
+
+  const playPrevEpisode = useCallback(() => {
+    if (episodes && episodes.length > 0 && item && onEpisodeSelect) {
+      const activeCardId = item._episodeCardId || item.id;
+      const activeCardIdStr = activeCardId !== undefined && activeCardId !== null ? String(activeCardId) : '';
+      const curIndex = episodes.findIndex((ep: any) => {
+        if (ep.id === undefined || ep.id === null) return false;
+        const epIdStr = String(ep.id);
+        return (
+          epIdStr === activeCardIdStr ||
+          epIdStr === activeCardIdStr.replace('ep_', '') ||
+          activeCardIdStr === epIdStr.replace('ep_', '')
+        );
+      });
+
+      if (curIndex !== -1) {
+        const getEpNum = (ep: any) => {
+          const numVal = ep.series_number ?? ep.episode_number;
+          return numVal !== undefined ? Number(numVal) : NaN;
+        };
+
+        // Determine if the episode list is descending based on episode numbers
+        let isDescending = false;
+        const firstEpNum = getEpNum(episodes[0]);
+        const lastEpNum = getEpNum(episodes[episodes.length - 1]);
+        if (!isNaN(firstEpNum) && !isNaN(lastEpNum) && episodes.length > 1) {
+          isDescending = firstEpNum > lastEpNum;
+        }
+
+        const currentEpisodeObj = episodes[curIndex];
+        const curEpNum = getEpNum(currentEpisodeObj);
+
+        let prevEp = null;
+        if (!isNaN(curEpNum)) {
+          prevEp = episodes.find(
+            (ep: any) => getEpNum(ep) === curEpNum - 1
+          );
+        }
+
+        if (prevEp) {
+          saveProgress();
+          toast.info(`Playing Previous Episode: ${prevEp.name || prevEp.title}`);
+          onEpisodeSelect(prevEp);
+          return;
+        }
+
+        const prevIndex = isDescending ? curIndex + 1 : curIndex - 1;
+        if (prevIndex >= 0 && prevIndex < episodes.length) {
+          const prevEp = episodes[prevIndex];
+          saveProgress();
+          toast.info(`Playing Previous Episode: ${prevEp.name || prevEp.title}`);
+          onEpisodeSelect(prevEp);
+        }
+      }
+    }
+  }, [episodes, item, onEpisodeSelect, saveProgress]);
+
+  useEffect(() => {
+    if (contentType === 'tv') return;
+    const interval = setInterval(saveProgress, 30000);
+    window.addEventListener('beforeunload', saveProgress);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('beforeunload', saveProgress);
+      saveProgress();
+    };
+  }, [contentType, saveProgress]);
+
+  const handleProxyToggle = useCallback(
+    (newProxyState: boolean) => {
+      saveProgress();
+      setUseProxy(newProxyState);
+      hasRestoredProgress.current = false;
+      setReloadTrigger((prev) => prev + 1);
+    },
+    [saveProgress]
+  );
+
+  // --- EPG Updates ---
+  useEffect(() => {
+    if (contentType !== 'tv' || !channelInfo || !epgData) return;
+    const updateEPG = () => {
+      const now = Date.now();
+      const programs = epgData[channelInfo.id] || [];
+      const current = programs.find(
+        (p: any) =>
+          now >= new Date(p.start).getTime() && now < new Date(p.end).getTime()
+        );
+        setCurrentProgram(current || null);
+  
+        if (current) {
+          const start = new Date(current.start).getTime();
+          const end = new Date(current.end).getTime();
+          setProgramProgress(
+            Math.min(100, Math.max(0, ((now - start) / (end - start)) * 100))
+          );
+          setNextProgram(
+            programs.find((p: any) => new Date(p.start).getTime() >= end) || null
+          );
+        }
+      };
+      updateEPG();
+      const interval = setInterval(updateEPG, 10000);
+      return () => clearInterval(interval);
+    }, [contentType, channelInfo, epgData]);
+  
+    useEffect(() => {
+      setStreamError(null);
+      setRetryCount(0);
+    }, [itemId, streamUrl]);
+  
+    useEffect(() => {
+      if (previewChannelInfo) showControlsAndCursor();
+    }, [previewChannelInfo, showControlsAndCursor]);
+  
+    // Autoplay next page of episodes when they are loaded
+    useEffect(() => {
+      if (pendingNextIndex !== null && episodes && pendingNextIndex < episodes.length) {
+        const nextEp = episodes[pendingNextIndex];
+        setPendingNextIndex(null);
+        if (nextEp && onEpisodeSelect) {
+          toast.info(`Playing Next Episode: ${nextEp.name || nextEp.title}`);
+          onEpisodeSelect(nextEp);
+        }
+      }
+    }, [episodes, pendingNextIndex, onEpisodeSelect]);
+  
+    // Note: Only the essential non-video states are passed here.
+    // Make sure your `VideoContextTypes.ts` matches the cleaned up version provided in the previous step!
+    const value: VideoContextType = {
+      playerRef,
+      playerContainerRef,
+      settingsMenuRef,
+  
+      controlsVisible,
+      cursorVisible,
+      copied,
+      useProxy,
+      isTooltipVisible,
+      focusedIndex,
+      showChannelList,
+      showEpisodeList,
+      seekOverlay,
+      fitMode,
+      isSettingsMenuOpen,
+      activeSettingsMenu,
+      showSettingsButton,
+  
+      currentProgram,
+      nextProgram,
+      programProgress,
+      liveTime,
+      isFavorite,
+      retryCount,
+      reloadTrigger,
+      isRecovering,
+      isTizen,
+      streamError,
+  
+      streamUrl,
+      rawStreamUrl,
+      itemId,
+      subtitles,
+      contentType,
+      mediaId,
+      item,
+      seriesItem,
+      channelInfo,
+      previewChannelInfo,
+      epgData,
+      channels,
+      episodes,
+      initialPlaybackState,
+      channelGroups,
+      favorites,
+      recentChannels,
+      receivers: receivers || [],
+      isReceiver: isReceiver || false,
+      refreshReceivers: refreshReceivers || (() => {}),
+  
+      onBack,
+      toggleFavorite,
+      onNextChannel,
+      onPrevChannel,
+      onChannelSelect,
+      onEpisodeSelect,
+      onLoadMoreEpisodes,
+      playNextEpisode,
+      playPrevEpisode,
+  
+      handleSkipButtonClick,
+      setControlsVisible,
+      setCursorVisible,
+      setIsTooltipVisible,
+      setFocusedIndex,
+      setShowChannelList,
+      setShowEpisodeList,
+      showControlsAndCursor,
+      cycleFitMode,
+      toggleSettingsMenu,
+      setActiveSettingsMenu,
+      setIsSettingsMenuOpen,
+      handleCopyLink,
+      setUseProxy: handleProxyToggle,
+      handleCast,
+      onProviderChange,
+      handleCanPlay,
+      handleTimeUpdate,
+      handleError,
+      handleEnded,
+      toggleChannelList,
+      handleVideoClick: showControlsAndCursor,
+      handleMouseMove: showControlsAndCursor,
+    };
+  
+    return (
+      <VideoContext.Provider value={value}>{children}</VideoContext.Provider>
+    );
+  };
